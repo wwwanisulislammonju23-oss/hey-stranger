@@ -1,0 +1,357 @@
+<!doctype html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HeyStranger</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,sans-serif;background:#14121f;color:#f2f0fa}
+main{max-width:520px;margin:auto;height:100dvh;display:flex;flex-direction:column;padding:12px}
+h1{margin:4px 0 12px;font-size:22px;color:#b79cff}
+button{border:0;border-radius:10px;padding:11px 14px;background:#7c5cff;color:#fff;font-size:15px}
+button.alt{background:#332f47}
+.hide{display:none!important}
+.center{margin:auto;text-align:center;display:flex;flex-direction:column;gap:14px;align-items:center}
+#chat{flex:1;display:flex;flex-direction:column;min-height:0}
+#msgs{flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:6px;padding:8px 0}
+.m{max-width:80%;padding:8px 12px;border-radius:14px;background:#2a2640;overflow-wrap:anywhere;white-space:pre-wrap}
+.me{align-self:flex-end;background:#7c5cff}
+.row{display:flex;gap:6px}
+input[type=text]{flex:1;min-width:0;border-radius:10px;border:0;padding:11px;font-size:16px}
+.card{background:#221f33;border-radius:12px;padding:10px;margin:8px 0;white-space:pre-wrap;text-align:left}
+#admin,#friends{overflow-y:auto}
+</style>
+</head>
+<body>
+<main>
+<h1>HeyStranger</h1>
+
+<section id="login" class="center">
+  <p>অপরিচিত কারও সাথে আড্ডা দিন। শুধু ১৮ বছর বা তার বেশি বয়সীদের জন্য।</p>
+  <label><input type="checkbox" id="age"> আমার বয়স ১৮+ এবং আমি ভদ্রভাবে কথা বলব</label>
+  <button id="google">Google দিয়ে লগইন</button>
+</section>
+
+<section id="home" class="center hide">
+  <p id="status">নতুন কারও সাথে কথা বলতে প্রস্তুত?</p>
+  <button id="find">কাউকে খুঁজুন</button>
+  <button id="cancel" class="alt hide">বাতিল</button>
+  <button id="friendsBtn" class="alt">আমার বন্ধুরা</button>
+  <button id="adminBtn" class="alt hide">অ্যাডমিন</button>
+  <button id="logout" class="alt">লগআউট</button>
+  <small>ফোন নম্বর, ঠিকানা, ছবি বা টাকা কাউকে দেবেন না।</small>
+</section>
+
+<section id="chat" class="hide">
+  <div class="row">
+    <button id="leave" class="alt hide">ফিরে যান</button>
+    <button id="next" class="alt">পরের জন</button>
+    <button id="addFriend" class="alt">বন্ধু যোগ</button>
+    <button id="report" class="alt">রিপোর্ট</button>
+    <button id="block" class="alt">ব্লক</button>
+  </div>
+  <div id="msgs"></div>
+  <form id="form" class="row">
+    <input type="text" id="text" maxlength="500" placeholder="মেসেজ লিখুন" autocomplete="off">
+    <button>পাঠান</button>
+  </form>
+</section>
+
+<section id="friends" class="hide">
+  <button id="friendsBack" class="alt">ফিরে যান</button>
+  <div id="friendList"></div>
+</section>
+
+<section id="admin" class="hide">
+  <button id="back" class="alt">ফিরে যান</button>
+  <div id="reports"></div>
+</section>
+</main>
+
+<script type="module">
+import {initializeApp} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+import {getAuth,GoogleAuthProvider,signInWithPopup,signOut,onAuthStateChanged}
+  from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+import {getFirestore,doc,getDoc,getDocs,setDoc,updateDoc,deleteDoc,addDoc,collection,query,where,
+  orderBy,limit,onSnapshot,runTransaction,serverTimestamp,Timestamp}
+  from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+
+// ===== এখানে আপনার Firebase config বসান =====
+const firebaseConfig = {
+  apiKey: "AIzaSyB07YEsZFBvrwNHxgGBmM7lIg67hOYUckc",
+  authDomain: "hey-stranger-88a34.firebaseapp.com",
+  projectId: "hey-stranger-88a34",
+  appId: "1:1043172766034:web:e8441255e29a6b29380a8b"
+};
+// ============================================
+
+// নিষিদ্ধ শব্দ: নিজের ইচ্ছামতো যোগ করুন
+const BAD_WORDS = ["fuck","sex","nude","চোদ","মাগি"];
+
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app), db = getFirestore(app);
+const $ = id => document.getElementById(id);
+const show = id => ["login","home","chat","friends","admin"].forEach(s => $(s).classList.toggle("hide", s!==id));
+
+let me=null, chatId=null, partner=null, waiting=false, timer=null;
+let unsubChats=null, unsubMsgs=null;
+let friendId=null, friendDoc=null, friendMap=new Map(), unsubFriends=null, unsubPair=null;
+
+$("google").onclick = async () => {
+  if(!$("age").checked) return alert("আগে বয়সের ঘরে টিক দিন।");
+  try{ await signInWithPopup(auth, new GoogleAuthProvider()); }
+  catch(e){ alert("লগইন হয়নি: "+e.code); }
+};
+$("logout").onclick = async () => { await stopWaiting(); await signOut(auth); };
+
+onAuthStateChanged(auth, async user => {
+  unsubChats?.(); unsubMsgs?.(); unsubFriends?.(); unsubPair?.(); clearInterval(timer);
+  friendId=null; friendDoc=null; friendMap=new Map();
+  me=user; chatId=null; waiting=false;
+  if(!user) return show("login");
+  try{
+    if((await getDoc(doc(db,"banned",user.uid))).exists()){
+      alert("আপনার অ্যাকাউন্ট বন্ধ করা হয়েছে।"); return signOut(auth);
+    }
+    const ref = doc(db,"users",user.uid);
+    if(!(await getDoc(ref)).exists()){
+      if(!$("age").checked) return signOut(auth);
+      await setDoc(ref,{adult:true,createdAt:serverTimestamp()});
+    }
+    $("adminBtn").classList.toggle("hide", !(await getDoc(doc(db,"admins",user.uid))).exists());
+    show("home"); idle();
+    watchChats();
+    watchFriends();
+  }catch(e){ alert("সমস্যা হয়েছে: "+e.code); }
+});
+
+function watchChats(){
+  const q = query(collection(db,"chats"), where("members","array-contains",me.uid), where("active","==",true));
+  unsubChats = onSnapshot(q, snap => {
+    const d = snap.docs[0];
+    if(d && d.id!==chatId) openChat(d);
+    else if(!d && chatId) closeChat("অন্যজন চ্যাট ছেড়ে গেছেন।");
+  });
+}
+
+function idle(msg){
+  $("status").textContent = msg || "নতুন কারও সাথে কথা বলতে প্রস্তুত?";
+  $("find").classList.remove("hide"); $("cancel").classList.add("hide");
+}
+
+$("find").onclick = startWaiting;
+$("cancel").onclick = async () => { await stopWaiting(); idle(); };
+
+async function startWaiting(){
+  waiting=true;
+  $("status").textContent="কাউকে খোঁজা হচ্ছে...";
+  $("find").classList.add("hide"); $("cancel").classList.remove("hide");
+  const myChat = doc(collection(db,"chats")).id;
+  try{
+    await setDoc(doc(db,"queue",me.uid),{chatId:myChat,ts:serverTimestamp()});
+  }catch(e){ waiting=false; return idle("শুরু করা যায়নি: "+e.code); }
+  await tryMatch();
+  clearInterval(timer);
+  timer=setInterval(async()=>{
+    if(!waiting) return;
+    try{ await updateDoc(doc(db,"queue",me.uid),{ts:serverTimestamp()}); await tryMatch(); }catch(e){}
+  },5000);
+}
+
+async function stopWaiting(){
+  waiting=false; clearInterval(timer);
+  if(me) await deleteDoc(doc(db,"queue",me.uid)).catch(()=>{});
+}
+
+async function tryMatch(){
+  const fresh = Timestamp.fromMillis(Date.now()-60000);
+  const snap = await getDocs(query(collection(db,"queue"), where("ts",">",fresh), orderBy("ts"), limit(10)));
+  for(const other of snap.docs){
+    if(!waiting) return;
+    if(other.id===me.uid) continue;
+    try{
+      await runTransaction(db, async tx => {
+        const mine = await tx.get(doc(db,"queue",me.uid));
+        const theirs = await tx.get(doc(db,"queue",other.id));
+        if(!mine.exists()||!theirs.exists()) throw new Error("gone");
+        tx.set(doc(db,"chats",theirs.data().chatId),
+          {members:[me.uid,other.id],active:true,createdAt:serverTimestamp()});
+        tx.delete(theirs.ref);
+        tx.delete(mine.ref);
+      });
+      return;
+    }catch(e){ /* ব্লক করা বা অন্য কারও সাথে যুক্ত: পরেরজন */ }
+  }
+}
+
+function openChat(d){
+  waiting=false; clearInterval(timer);
+  deleteDoc(doc(db,"queue",me.uid)).catch(()=>{});
+  chatId=d.id; friendId=null; partner=d.data().members.find(u=>u!==me.uid);
+  chatMode(false); watchPair();
+  listen(collection(db,"chats",chatId,"messages"));
+}
+
+function listen(col){
+  unsubMsgs?.();
+  $("msgs").replaceChildren(); show("chat");
+  unsubMsgs = onSnapshot(query(col, orderBy("ts")), snap => {
+    $("msgs").replaceChildren(...snap.docs.map(m=>{
+      const el=document.createElement("div");
+      el.className="m"+(m.data().from===me.uid?" me":"");
+      el.textContent=m.data().text;
+      return el;
+    }));
+    $("msgs").scrollTop=$("msgs").scrollHeight;
+  });
+}
+
+function closeChat(msg){
+  unsubMsgs?.(); unsubPair?.(); chatId=null; friendId=null; partner=null;
+  show("home"); idle(msg);
+}
+
+async function endChat(){
+  if(!chatId) return;
+  const id=chatId;
+  closeChat("চ্যাট শেষ হয়েছে।");
+  await updateDoc(doc(db,"chats",id),{active:false}).catch(()=>{});
+}
+
+$("next").onclick = async () => { await endChat(); startWaiting(); };
+
+async function blockUser(who){
+  await setDoc(doc(db,"users",me.uid,"blocked",who),{ts:serverTimestamp()});
+  await deleteDoc(doc(db,"friends",pairId(who))).catch(()=>{});
+}
+
+async function leaveAfterBlock(){
+  if(friendId) closeChat("ব্লক করা হয়েছে।"); else await endChat();
+}
+
+$("block").onclick = async () => {
+  if(!confirm("এই ব্যক্তিকে ব্লক করবেন?")) return;
+  await blockUser(partner);
+  await leaveAfterBlock();
+};
+
+$("report").onclick = async () => {
+  const reason = prompt("কী সমস্যা হয়েছে?");
+  if(!reason) return;
+  const data={from:me.uid,against:partner,chatId:friendId||chatId,reason:reason.slice(0,300),ts:serverTimestamp()};
+  if(friendId) data.friend=true;
+  const against=partner;
+  await addDoc(collection(db,"reports"),data);
+  await blockUser(against);
+  await leaveAfterBlock();
+  alert("রিপোর্ট জমা হয়েছে।");
+};
+
+// ===== বন্ধু =====
+const pairId = other => [me.uid,other].sort().join("_");
+const askName = () => (prompt("বন্ধু আপনাকে কী নামে দেখবে?")||"").trim().slice(0,20);
+
+function chatMode(isFriend){
+  $("leave").classList.toggle("hide",!isFriend);
+  $("next").classList.toggle("hide",isFriend);
+  $("addFriend").classList.toggle("hide",isFriend);
+}
+
+function watchPair(){
+  unsubPair?.();
+  const btn=$("addFriend");
+  btn.disabled=true; btn.textContent="বন্ধু যোগ"; friendDoc=null;
+  unsubPair = onSnapshot(doc(db,"friends",pairId(partner)), d => {
+    friendDoc = d.exists() ? d.data() : null;
+    const yes = friendDoc?.yes || [];
+    btn.disabled = yes.includes(me.uid);
+    btn.textContent = yes.length===2 ? "বন্ধু ✓" : yes.includes(me.uid) ? "অনুরোধ গেছে"
+      : yes.length ? "অনুরোধ গ্রহণ" : "বন্ধু যোগ";
+  });
+}
+
+$("addFriend").onclick = async () => {
+  const other=partner, id=pairId(other), current=chatId;
+  const name=askName();
+  if(!name) return;
+  const ref=doc(db,"friends",id);
+  try{
+    await runTransaction(db, async tx => {
+      const d = await tx.get(ref);
+      if(!d.exists()){
+        tx.set(ref,{members:[me.uid,other].sort(),yes:[me.uid],names:{[me.uid]:name},chatId:current});
+      }else if(!d.data().yes.includes(me.uid)){
+        tx.update(ref,{yes:[...d.data().yes,me.uid],names:{...d.data().names,[me.uid]:name}});
+      }
+    });
+  }catch(e){ alert("যোগ করা যায়নি।"); }
+};
+
+function watchFriends(){
+  unsubFriends = onSnapshot(query(collection(db,"friends"), where("members","array-contains",me.uid)), snap => {
+    friendMap = new Map(snap.docs.filter(d=>d.data().yes.length===2).map(d=>[d.id,d.data()]));
+    if(friendId && !friendMap.has(friendId)) closeChat("এই বন্ধুত্ব আর নেই।");
+    drawFriends();
+  });
+}
+
+function drawFriends(){
+  $("friendList").replaceChildren();
+  if(!friendMap.size) $("friendList").textContent="এখনো কোনো বন্ধু নেই।";
+  for(const [id,f] of friendMap){
+    const other=f.members.find(u=>u!==me.uid);
+    const card=document.createElement("div"); card.className="card";
+    card.textContent=(f.names[other]||"বন্ধু")+"\n\n";
+    const talk=document.createElement("button"); talk.textContent="চ্যাট";
+    talk.onclick=()=>{
+      friendId=id; partner=other; chatMode(true);
+      listen(collection(db,"friends",id,"messages"));
+    };
+    const del=document.createElement("button"); del.className="alt"; del.textContent="বন্ধু বাদ দিন";
+    del.style.marginLeft="6px";
+    del.onclick=async()=>{ if(confirm("বাদ দেবেন?")) await deleteDoc(doc(db,"friends",id)); };
+    card.append(talk,del); $("friendList").append(card);
+  }
+}
+
+$("friendsBtn").onclick = async () => { await stopWaiting(); idle(); drawFriends(); show("friends"); };
+$("friendsBack").onclick = () => show("home");
+$("leave").onclick = () => { unsubMsgs?.(); friendId=null; partner=null; show("friends"); };
+
+$("form").onsubmit = async e => {
+  e.preventDefault();
+  const text=$("text").value.trim();
+  if(!text||(!chatId&&!friendId)) return;
+  if(/(https?:\/\/|www\.|[0-9০-৯]([ -]?[0-9০-৯]){7,})/i.test(text)) return alert("লিংক বা ফোন নম্বর পাঠানো যাবে না।");
+  if(BAD_WORDS.some(w=>text.toLowerCase().includes(w))) return alert("এই শব্দ ব্যবহার করা যাবে না।");
+  $("text").value="";
+  try{
+    const col = friendId ? collection(db,"friends",friendId,"messages") : collection(db,"chats",chatId,"messages");
+    await addDoc(col,{from:me.uid,text,ts:serverTimestamp()});
+  }catch(err){ alert("মেসেজ যায়নি।"); }
+};
+
+$("adminBtn").onclick = async () => {
+  show("admin"); $("reports").textContent="লোড হচ্ছে...";
+  const snap = await getDocs(query(collection(db,"reports"), orderBy("ts","desc"), limit(30)));
+  $("reports").replaceChildren();
+  if(snap.empty) $("reports").textContent="কোনো রিপোর্ট নেই।";
+  for(const r of snap.docs){
+    const x=r.data();
+    const msgs = await getDocs(query(collection(db,x.friend?"friends":"chats",x.chatId,"messages"), orderBy("ts")));
+    const card=document.createElement("div"); card.className="card";
+    card.textContent="কারণ: "+x.reason+"\n\n"+
+      msgs.docs.map(m=>(m.data().from===x.against?"অভিযুক্ত: ":"অভিযোগকারী: ")+m.data().text).join("\n")+"\n\n";
+    const ban=document.createElement("button"); ban.textContent="ব্যান করুন";
+    ban.onclick=async()=>{
+      await setDoc(doc(db,"banned",x.against),{ts:serverTimestamp()});
+      ban.textContent="ব্যান হয়েছে"; ban.disabled=true;
+    };
+    card.append(ban); $("reports").append(card);
+  }
+};
+$("back").onclick = () => chatId ? show("chat") : show("home");
+</script>
+</body>
+</html>

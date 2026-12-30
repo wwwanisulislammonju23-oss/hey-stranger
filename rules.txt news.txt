@@ -1,0 +1,144 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function uid() { return request.auth.uid; }
+    function ok() {
+      return request.auth != null
+        && !exists(/databases/$(database)/documents/banned/$(request.auth.uid));
+    }
+    function isAdmin() {
+      return request.auth != null
+        && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+    function blocked(a, b) {
+      return exists(/databases/$(database)/documents/users/$(a)/blocked/$(b));
+    }
+
+    match /users/{id} {
+      allow get: if request.auth != null && uid() == id;
+      allow create: if ok() && uid() == id && request.resource.data.adult == true;
+      match /blocked/{other} {
+        allow create, update: if ok() && uid() == id;
+      }
+    }
+
+    match /queue/{id} {
+      allow read: if ok();
+      allow create, update: if ok() && uid() == id
+        && exists(/databases/$(database)/documents/users/$(id))
+        && request.resource.data.ts == request.time
+        && request.resource.data.chatId is string;
+      allow delete: if ok() && (uid() == id
+        || (existsAfter(/databases/$(database)/documents/chats/$(resource.data.chatId))
+            && uid() in getAfter(/databases/$(database)/documents/chats/$(resource.data.chatId)).data.members
+            && id in getAfter(/databases/$(database)/documents/chats/$(resource.data.chatId)).data.members));
+    }
+
+    match /chats/{chatId} {
+      allow read: if request.auth != null && (uid() in resource.data.members || isAdmin());
+      allow create: if ok()
+        && request.resource.data.members.size() == 2
+        && request.resource.data.members[0] == uid()
+        && request.resource.data.members[1] != uid()
+        && request.resource.data.active == true
+        && exists(/databases/$(database)/documents/queue/$(uid()))
+        && get(/databases/$(database)/documents/queue/$(request.resource.data.members[1])).data.chatId == chatId
+        && !blocked(uid(), request.resource.data.members[1])
+        && !blocked(request.resource.data.members[1], uid());
+      allow update: if ok() && uid() in resource.data.members
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['active'])
+        && request.resource.data.active == false;
+
+      match /messages/{msg} {
+        allow read: if request.auth != null && (isAdmin()
+          || uid() in get(/databases/$(database)/documents/chats/$(chatId)).data.members);
+        allow create: if ok()
+          && uid() in get(/databases/$(database)/documents/chats/$(chatId)).data.members
+          && get(/databases/$(database)/documents/chats/$(chatId)).data.active == true
+          && request.resource.data.keys().hasOnly(['from','text','ts'])
+          && request.resource.data.from == uid()
+          && request.resource.data.text is string
+          && request.resource.data.text.size() > 0
+          && request.resource.data.text.size() <= 500
+          && request.resource.data.ts == request.time;
+      }
+    }
+
+    function noBlock(m) {
+      return !blocked(m[0], m[1]) && !blocked(m[1], m[0]);
+    }
+    function goodName(d) {
+      return d.names[request.auth.uid] is string
+        && d.names[request.auth.uid].size() > 0
+        && d.names[request.auth.uid].size() <= 20;
+    }
+
+    match /friends/{pid} {
+      allow get: if request.auth != null && uid() in pid.split('_');
+      allow list: if request.auth != null && uid() in resource.data.members;
+      allow create: if ok()
+        && request.resource.data.keys().hasOnly(['members','yes','names','chatId'])
+        && request.resource.data.members.size() == 2
+        && pid == request.resource.data.members[0] + '_' + request.resource.data.members[1]
+        && uid() in request.resource.data.members
+        && request.resource.data.yes == [request.auth.uid]
+        && request.resource.data.names.keys().hasOnly([request.auth.uid])
+        && goodName(request.resource.data)
+        && get(/databases/$(database)/documents/chats/$(request.resource.data.chatId)).data.active == true
+        && get(/databases/$(database)/documents/chats/$(request.resource.data.chatId)).data.members.hasAll(request.resource.data.members)
+        && noBlock(request.resource.data.members);
+      allow update: if ok()
+        && uid() in resource.data.members
+        && resource.data.yes.size() == 1
+        && !(uid() in resource.data.yes)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['yes','names'])
+        && request.resource.data.yes == resource.data.yes.concat([request.auth.uid])
+        && request.resource.data.names.diff(resource.data.names).affectedKeys().hasOnly([request.auth.uid])
+        && goodName(request.resource.data)
+        && noBlock(resource.data.members);
+      allow delete: if request.auth != null && uid() in resource.data.members;
+
+      match /messages/{msg} {
+        allow read: if request.auth != null && (isAdmin() || uid() in pid.split('_'));
+        allow create: if ok()
+          && uid() in get(/databases/$(database)/documents/friends/$(pid)).data.members
+          && get(/databases/$(database)/documents/friends/$(pid)).data.yes.size() == 2
+          && noBlock(get(/databases/$(database)/documents/friends/$(pid)).data.members)
+          && request.resource.data.keys().hasOnly(['from','text','ts'])
+          && request.resource.data.from == uid()
+          && request.resource.data.text is string
+          && request.resource.data.text.size() > 0
+          && request.resource.data.text.size() <= 500
+          && request.resource.data.ts == request.time;
+      }
+    }
+
+    match /reports/{r} {
+      function base() {
+        return ok()
+          && request.resource.data.from == request.auth.uid
+          && request.resource.data.against != request.auth.uid
+          && request.resource.data.reason is string
+          && request.resource.data.reason.size() <= 300;
+      }
+      allow create: if base()
+        && !('friend' in request.resource.data)
+        && get(/databases/$(database)/documents/chats/$(request.resource.data.chatId)).data.members
+             .hasAll([request.auth.uid, request.resource.data.against]);
+      allow create: if base()
+        && request.resource.data.get('friend', false) == true
+        && get(/databases/$(database)/documents/friends/$(request.resource.data.chatId)).data.members
+             .hasAll([request.auth.uid, request.resource.data.against]);
+      allow read: if isAdmin();
+    }
+
+    match /banned/{id} {
+      allow get: if request.auth != null && (uid() == id || isAdmin());
+      allow write: if isAdmin();
+    }
+
+    match /admins/{id} {
+      allow get: if request.auth != null && uid() == id;
+    }
+  }
+}
